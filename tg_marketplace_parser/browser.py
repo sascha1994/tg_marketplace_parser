@@ -21,6 +21,8 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
         self.settings = settings
         self._playwright = None
         self._context = None
+        self._cdp_browser = None
+        self._is_cdp: bool = False
         self._warm_pages: dict[str, object] = {}
         self._lock = asyncio.Lock()
         self._last_used: float = 0.0
@@ -40,11 +42,15 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
     async def _idle_watchdog(self) -> None:
         while True:
             await asyncio.sleep(30)
-            if self._context is not None and self._last_used > 0:
+            if not self._is_cdp and self._context is not None and self._last_used > 0:
                 idle_for = time.time() - self._last_used
                 if idle_for >= self.settings.browser_idle_timeout:
                     async with self._lock:
-                        if self._context is not None and (time.time() - self._last_used) >= self.settings.browser_idle_timeout:
+                        if (
+                            not self._is_cdp
+                            and self._context is not None
+                            and (time.time() - self._last_used) >= self.settings.browser_idle_timeout
+                        ):
                             log("Закрытие браузера Ozon после простоя для освобождения памяти")
                             await self._close_unlocked()
     async def _apply_cdp_stealth(self, page) -> None:
@@ -93,35 +99,51 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
                     },
                 }
 
+            if self._is_cdp:
+                await page.add_init_script(MINIMAL_STEALTH_SCRIPT)
+
             cdp = await page.context.new_cdp_session(page)
             await cdp.send("Emulation.setUserAgentOverride", self._cdp_ua_metadata)
     async def _ensure_context(self) -> bool:
         if not self._available:
             return False
         if self._context is not None:
-            self._last_used = time.time()
-            return True
+            if self._is_cdp:
+                is_conn = getattr(self._cdp_browser, "is_connected", None)
+                if self._cdp_browser is None or (callable(is_conn) and not is_conn()):
+                    log(
+                        "Соединение с внешним CDP-браузером потеряно; выполняется переподключение...",
+                        logging.WARNING,
+                    )
+                    await self._close_unlocked()
+                else:
+                    self._last_used = time.time()
+                    return True
+            else:
+                self._last_used = time.time()
+                return True
 
-        os.makedirs(self.settings.browser_profile_dir, exist_ok=True)
-        for lock_file in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-            lock_path = os.path.join(self.settings.browser_profile_dir, lock_file)
-            with suppress(OSError):
-                if os.path.lexists(lock_path):
-                    os.unlink(lock_path)
-
+        cdp_url = os.getenv("OZON_BROWSER_CDP_URL", "").strip()
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, _ensure_playwright_browser_installed)
-
-            self._playwright = await async_playwright_factory().start()
-            cdp_url = os.getenv("OZON_BROWSER_CDP_URL", "").strip()
             if cdp_url:
+                self._playwright = await async_playwright_factory().start()
                 browser = await self._playwright.chromium.connect_over_cdp(cdp_url)
-                contexts = browser.contexts
-                self._context = contexts[0] if contexts else await browser.new_context()
-                await self._context.add_init_script(MINIMAL_STEALTH_SCRIPT)
+                self._cdp_browser = browser
+                self._is_cdp = True
+                self._context = browser.contexts[0] if browser.contexts else await browser.new_context()
                 log(f"Подключён внешний браузер по CDP: {cdp_url}")
             else:
+                os.makedirs(self.settings.browser_profile_dir, exist_ok=True)
+                for lock_file in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                    lock_path = os.path.join(self.settings.browser_profile_dir, lock_file)
+                    with suppress(OSError):
+                        if os.path.lexists(lock_path):
+                            os.unlink(lock_path)
+
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, _ensure_playwright_browser_installed)
+
+                self._playwright = await async_playwright_factory().start()
                 chrome_args = [
                     "--disable-blink-features=AutomationControlled",
                     "--disable-dev-shm-usage",
@@ -159,6 +181,8 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
                     launch_kwargs.pop("ignore_default_args", None)
                     self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
 
+                self._is_cdp = False
+                self._cdp_browser = None
                 await self._context.add_init_script(MINIMAL_STEALTH_SCRIPT)
                 init_page = self._context.pages[0] if self._context.pages else await self._context.new_page()
                 await self._apply_cdp_stealth(init_page)
@@ -195,9 +219,13 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
                 await page.close()
         self._warm_pages.clear()
         if self._context is not None:
-            with suppress(Exception):
-                await self._context.close()
+            if not self._is_cdp:
+                with suppress(Exception):
+                    await self._context.close()
             self._context = None
+        self._cdp_browser = None
+        self._is_cdp = False
+        self._cdp_ua_metadata = None
         if self._playwright is not None:
             with suppress(Exception):
                 await self._playwright.stop()
