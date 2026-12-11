@@ -1128,6 +1128,10 @@ class PipelineMixin:
                 failed_keys.append(product.sku_key)
                 blocked_count += 1
                 continue
+            autobuy = getattr(self, "autobuy", None)
+            if autobuy is not None and job.target_channel != "test":
+                with suppress(Exception):
+                    autobuy.enqueue_product(product)
             if product.platform == "Ozon" and not self.passes_ozon_discount_filter(product):
                 record_stat(self, "filtered_ozon_discount")
                 record_stat(self, "rejected")

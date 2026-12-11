@@ -88,6 +88,14 @@ class Settings:
     catchup_max_messages: int = 50
     catchup_max_age_seconds: int = 6 * 3600
     heartbeat_interval_seconds: int = 30
+    autobuy_enabled: bool = False
+    autobuy_browser_cdp_url: str = ""
+    autobuy_browser_vnc_url: str = ""
+    autobuy_notify_chat_id: int | None = None
+    autobuy_daily_budget_byn: float = 100.0
+    autobuy_sku_cooldown_days: int = 30
+    autobuy_confirm_timeout_seconds: int = 900
+    autobuy_max_price_drift_percent: float = 5.0
 
     @property
     def heartbeat_path(self) -> str:
@@ -154,6 +162,8 @@ class Settings:
         except ZoneInfoNotFoundError as exc:
             raise ConfigError(f"TIMEZONE содержит неизвестную временную зону: {timezone!r}") from exc
 
+        autobuy_notify_chat_id = env_int("AUTOBUY_NOTIFY_CHAT_ID", default=0) or None
+
         return cls(
             api_id=env_int("TG_API_ID", minimum=1),
             api_hash=api_hash,
@@ -201,4 +211,12 @@ class Settings:
             catchup_max_messages=env_int("CATCHUP_MAX_MESSAGES", default=50, minimum=0),
             catchup_max_age_seconds=env_int("CATCHUP_MAX_AGE_SECONDS", default=6 * 3600, minimum=0),
             heartbeat_interval_seconds=env_int("HEARTBEAT_INTERVAL_SECONDS", default=30, minimum=5),
+            autobuy_enabled=env_bool("AUTOBUY_ENABLED", default=False),
+            autobuy_browser_cdp_url=os.getenv("AUTOBUY_BROWSER_CDP_URL", "").strip(),
+            autobuy_browser_vnc_url=os.getenv("AUTOBUY_BROWSER_VNC_URL", "").strip(),
+            autobuy_notify_chat_id=autobuy_notify_chat_id,
+            autobuy_daily_budget_byn=env_float("AUTOBUY_DAILY_BUDGET_BYN", default=100.0, minimum=0.0),
+            autobuy_sku_cooldown_days=env_int("AUTOBUY_SKU_COOLDOWN_DAYS", default=30, minimum=0),
+            autobuy_confirm_timeout_seconds=env_int("AUTOBUY_CONFIRM_TIMEOUT_SECONDS", default=900, minimum=60),
+            autobuy_max_price_drift_percent=env_float("AUTOBUY_MAX_PRICE_DRIFT_PERCENT", default=5.0, minimum=0.0),
         )

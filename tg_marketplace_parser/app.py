@@ -3,6 +3,7 @@ import asyncio
 import os
 from telethon import TelegramClient
 from .admin import AdminMixin
+from .autobuy import AutobuyManager
 from .browser import OzonBrowserResolver
 from .config import Settings
 from .market_data import MarketDataMixin
@@ -23,6 +24,7 @@ class ParserApp(SourcesMixin, MarketDataMixin, PipelineMixin, AdminMixin, Runtim
         self.user_client = TelegramClient(settings.user_session_path, settings.api_id, settings.api_hash)
         self.bot_client = TelegramClient(settings.bot_session_path, settings.api_id, settings.api_hash)
         self.db = DuplicateDB(settings.db_path, settings.cooldown_hours, settings.pending_ttl_minutes)
+        self.autobuy = AutobuyManager(self)
         self.state = ParserState()
         self.restore_stats_from_db()
         self.http_session: aiohttp.ClientSession | None = None

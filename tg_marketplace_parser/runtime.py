@@ -199,6 +199,8 @@ class RuntimeMixin:
                 name="publication-views",
             )
             self.heartbeat_task = asyncio.create_task(self.heartbeat_worker(), name="heartbeat")
+            if getattr(self, "autobuy", None) is not None:
+                await self.autobuy.start()
             await self.bot_client.send_message(
                 self.settings.admin_id,
                 self.get_stats_text(),
@@ -220,6 +222,8 @@ class RuntimeMixin:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            if getattr(self, "autobuy", None) is not None:
+                await self.autobuy.stop()
             await self.browser_resolver.close()
             if self.curl_session is not None:
                 with suppress(Exception):

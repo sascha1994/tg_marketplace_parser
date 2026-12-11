@@ -1,0 +1,56 @@
+# Изолированный авторизованный браузер для модуля автопокупки (отдельно от shared-browser парсера).
+# Включает прокси buyer-browser-cdp (nginx) для внешнего доступа к CDP на порту 9222.
+#
+# Подключение в .env парсера:
+#   AUTOBUY_ENABLED=true
+#   AUTOBUY_BROWSER_CDP_URL=http://buyer-browser:9222
+#   AUTOBUY_BROWSER_VNC_URL=http://<IP_СЕРВЕРА>:3012
+#
+# Перед включением автопокупки откройте KasmVNC (http://<IP_СЕРВЕРА>:3012),
+# войдите в аккаунт Ozon и выберите нужный пункт выдачи.
+
+services:
+  buyer-browser:
+    image: lscr.io/linuxserver/chromium:latest
+    container_name: buyer-browser
+    restart: unless-stopped
+    shm_size: "512m"
+    mem_limit: 1536m
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TIMEZONE:-Europe/Minsk}
+      - CHROME_CLI=--remote-debugging-port=9223 --no-first-run --renderer-process-limit=3 --disk-cache-size=52428800 --disable-background-networking --disable-sync https://ozon.by/
+    volumes:
+      - ${BUYER_BROWSER_CONFIG_DIR:-./config}:/config
+    ports:
+      - "3012:3000"
+      - "3013:3001"
+    networks:
+      - browser_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  buyer-browser-cdp:
+    image: nginx:alpine
+    container_name: buyer-browser-cdp
+    restart: unless-stopped
+    depends_on:
+      - buyer-browser
+    network_mode: "service:buyer-browser"
+    volumes:
+      - ./nginx-cdp.conf:/etc/nginx/nginx.conf:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  browser_net:
+    external: true

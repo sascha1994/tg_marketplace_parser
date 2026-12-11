@@ -10,6 +10,12 @@ from telethon import (
 import time
 from zoneinfo import ZoneInfo
 from . import __version__, thresholds, topics
+from .autobuy.telegram_ui import (
+    get_autobuy_menu_keyboard,
+    get_autobuy_menu_text,
+    handle_autobuy_callback,
+    handle_autobuy_text_input,
+)
 from .common import log
 from .common import validate_marketplace_url
 from .message_parsing import extract_links
@@ -606,7 +612,7 @@ class AdminMixin:
             if self.state.is_paused
             else Button.inline("⏸ Пауза", b"pause")
         )
-        return [
+        rows = [
             [Button.inline("🔄 Обновить", b"refresh"), pause_button],
             [
                 Button.inline("⚙️ Фильтры", b"menu_filters"),
@@ -621,6 +627,9 @@ class AdminMixin:
                 Button.inline("🛠 Сервис", b"menu_service"),
             ],
         ]
+        if getattr(self.settings, "autobuy_enabled", False):
+            rows.append([Button.inline("🛒 Автопокупка", b"ab_menu")])
+        return rows
 
     def get_filters_text(self) -> str:
         ozon_min_disc = thresholds.ozon_min_discount(self)
@@ -930,6 +939,8 @@ class AdminMixin:
         self.awaiting_price_increase_input = False
         self.awaiting_unavailable_discount_input = False
         self.awaiting_ozon_interval_input = False
+        self._autobuy_wizard = None
+        self._awaiting_autobuy_budget = False
 
     def _register_admin_handlers(self) -> None:
         @self.bot_client.on(events.NewMessage(chats=self.settings.admin_id, pattern=r"^/start$"))
@@ -938,6 +949,13 @@ class AdminMixin:
                 return
             self._reset_admin_input_modes()
             await event.respond(self.get_stats_text(), buttons=self.get_admin_keyboard())
+
+        @self.bot_client.on(events.NewMessage(chats=self.settings.admin_id, pattern=r"^/autobuy$"))
+        async def admin_autobuy_cmd(event):
+            if event.sender_id != self.settings.admin_id:
+                return
+            self._reset_admin_input_modes()
+            await event.respond(get_autobuy_menu_text(self), buttons=get_autobuy_menu_keyboard(self))
 
         @self.bot_client.on(events.NewMessage(chats=self.settings.admin_id))
         async def admin_settings_input(event):
@@ -954,6 +972,8 @@ class AdminMixin:
             if await self.enqueue_admin_test_message(event):
                 return
             if value.startswith("/"):
+                return
+            if await handle_autobuy_text_input(self, event, value):
                 return
             if getattr(self, "awaiting_ozon_discount_input", False):
                 try:
@@ -1048,6 +1068,9 @@ class AdminMixin:
                 await event.answer("Недостаточно прав", alert=True)
                 return
             data = event.data
+            if data.startswith(b"ab_"):
+                await handle_autobuy_callback(self, event)
+                return
             if data == b"refresh":
                 self._reset_admin_input_modes()
                 with suppress(MessageNotModifiedError):
