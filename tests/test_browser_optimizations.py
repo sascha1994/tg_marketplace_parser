@@ -431,6 +431,32 @@ class BrowserOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(fallback_card)
         self.assertEqual(fallback_card.price_byn, 9.10)
 
+        payload_with_logistics = {
+            "data": {
+                "products": [
+                    {
+                        "id": 257987757,
+                        "name": "Сосульки на елку",
+                        "totalQuantity": 5,
+                        "sizes": [
+                            {
+                                "price": {
+                                    "basic": 5021,
+                                    "product": 662,
+                                    "logistics": 75,
+                                },
+                                "stocks": [{"qty": 5}],
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        logistics_card = parse_wb_detail_payload(payload_with_logistics, sku="257987757", currency="BYN")
+        self.assertIsNotNone(logistics_card)
+        self.assertEqual(logistics_card.price_byn, 7.37)
+        self.assertEqual(logistics_card.old_price_byn, 50.21)
+
     def test_settings_defaults_wb_spp_to_zero(self) -> None:
         self.assertEqual(make_settings(self._tmpdir.name).wb_spp, 0)
         env = {

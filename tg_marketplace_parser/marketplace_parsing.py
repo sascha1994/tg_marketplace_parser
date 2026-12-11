@@ -327,12 +327,19 @@ def parse_wb_detail_payload(
         prod_kop = None
         basic_kop = None
         if isinstance(price_obj, dict):
-            prod_kop = (
-                price_obj.get("total")
-                or price_obj.get("product")
-                or price_obj.get("sale")
-                or price_obj.get("client")
-            )
+            total_kop = price_obj.get("total")
+            if total_kop:
+                prod_kop = total_kop
+            else:
+                base_prod = (
+                    price_obj.get("product")
+                    or price_obj.get("sale")
+                    or price_obj.get("client")
+                )
+                logistics_kop = price_obj.get("logistics") or 0
+                if base_prod:
+                    with suppress(TypeError, ValueError):
+                        prod_kop = int(base_prod) + max(0, int(logistics_kop))
             basic_kop = price_obj.get("basic")
         if not prod_kop:
             prod_kop = size.get("salePriceU") or size.get("priceU")
