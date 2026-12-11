@@ -379,7 +379,13 @@ class HttpClientMixin:
                         return extracted
 
         return None
-    async def upgrade_to_product_url(self, url: str, prefetched_body: bytes | None = None) -> str:
+    async def upgrade_to_product_url(
+        self,
+        url: str,
+        prefetched_body: bytes | None = None,
+        *,
+        skip_curl_if_no_new_cookies: bool = False,
+    ) -> str:
         """Если в URL нет артикула (например, ozon.ru/p/oXXXX), ищем его через каскад обхода антибота."""
         if has_expanded_product_url(url):
             return url
@@ -400,18 +406,21 @@ class HttpClientMixin:
             self.state.http_resolved += 1
             return via_tg
 
+        got_fresh_cookies = False
         if self.browser_resolver.is_available:
             via_browser, fresh_cookies = await self.browser_resolver.resolve_short_url(clean_url)
             if fresh_cookies:
+                got_fresh_cookies = True
                 self._sync_cookies_to_http_clients(fresh_cookies)
             if via_browser and has_expanded_product_url(via_browser):
                 self.state.browser_resolved += 1
                 return via_browser
 
-        via_curl = await self._resolve_via_curl_cffi(clean_url)
-        if via_curl and has_expanded_product_url(via_curl):
-            self.state.http_resolved += 1
-            return via_curl
+        if (not skip_curl_if_no_new_cookies) or got_fresh_cookies:
+            via_curl = await self._resolve_via_curl_cffi(clean_url)
+            if via_curl and has_expanded_product_url(via_curl):
+                self.state.http_resolved += 1
+                return via_curl
 
         via_api = await self._resolve_via_ozon_mobile_api(clean_url)
         if via_api and has_expanded_product_url(via_api):
@@ -494,11 +503,13 @@ class HttpClientMixin:
         clean_initial_url = strip_antibot_params(url)
         parsed_initial = urlparse(clean_initial_url)
 
+        curl_attempted = False
         if (
             is_ozon_host(parsed_initial.hostname)
             and OZON_SHORT_PATH_RE.match(parsed_initial.path or "")
         ):
             if self.curl_session is not None:
+                curl_attempted = True
                 via_curl = await self._resolve_via_curl_cffi(clean_initial_url)
                 if via_curl and has_expanded_product_url(via_curl):
                     self.state.http_resolved += 1
@@ -559,7 +570,11 @@ class HttpClientMixin:
             log(f"Конец цепочки: HTTP {status}, ozon-antibot={antibot}, {current_url}")
             break
 
-        resolved_url = await self.upgrade_to_product_url(clean_initial_url, prefetched_body=last_body)
+        resolved_url = await self.upgrade_to_product_url(
+            clean_initial_url,
+            prefetched_body=last_body,
+            skip_curl_if_no_new_cookies=curl_attempted,
+        )
         if has_expanded_product_url(resolved_url):
             return resolved_url
         log(

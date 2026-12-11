@@ -238,18 +238,32 @@ class PipelineMixin:
         end_dt = datetime.combine(end_date, end, tzinfo=now.tzinfo)
         return max(1, int((end_dt - now).total_seconds()))
 
-    async def fetch_card_for_product(self, product: ProductInfo, messages=(), source_text: str = ""):
+    async def fetch_card_for_product(
+        self,
+        product: ProductInfo,
+        messages=(),
+        source_text: str = "",
+        *,
+        require_avg_price: bool = True,
+        require_image: bool = True,
+    ):
         if product.platform == "Wildberries":
             return await self.fetch_wb_card_data(
                 product.sku or "",
                 messages=messages,
                 source_text=source_text,
             )
+        extra_kwargs: dict[str, bool] = {}
+        if not require_avg_price:
+            extra_kwargs["require_avg_price"] = False
+        if not require_image:
+            extra_kwargs["require_image"] = False
         return await self.fetch_ozon_card_data(
             product.sku or "",
             original_url=product.original_url,
             messages=messages,
             canonical_url=product.canonical_url,
+            **extra_kwargs,
         )
 
     async def resolve_wb_batch_card(
@@ -878,7 +892,17 @@ class PipelineMixin:
             if is_ozon:
                 self._last_ozon_stock_check_at = time.time()
             try:
-                card = await self.fetch_card_for_product(product)
+                if is_ozon:
+                    try:
+                        card = await self.fetch_card_for_product(
+                            product,
+                            require_avg_price=False,
+                            require_image=False,
+                        )
+                    except TypeError:
+                        card = await self.fetch_card_for_product(product)
+                else:
+                    card = await self.fetch_card_for_product(product)
             except Exception as exc:
                 card = None
                 self.record_admin_error(

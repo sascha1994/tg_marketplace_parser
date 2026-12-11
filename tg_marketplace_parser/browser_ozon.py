@@ -24,58 +24,70 @@ class OzonBrowserMixin:
     async def _warm_up_storefront(self, domain: str):
         """Открывает и прогревает главную страницу витрины (например https://ozon.by/ или https://www.ozon.ru/)."""
         assert self._context is not None
-        existing = self._warm_pages.get(domain)
-        if existing is not None:
-            with suppress(Exception):
-                if not existing.is_closed() and is_ozon_host(urlparse(existing.url).hostname):
-                    return existing
-            self._warm_pages.pop(domain, None)
-
-        page = await self._context.new_page()
-        await self._apply_cdp_stealth(page)
-        home_url = f"https://www.{domain}/" if domain == "ozon.ru" else f"https://{domain}/"
-
-        try:
-            resp = await page.goto(home_url, wait_until="domcontentloaded", timeout=12_000)
-            status = resp.status if resp else 0
-            title = ""
-            with suppress(Exception):
-                title = (await page.title()).strip()
-
-            deadline = time.monotonic() + self.settings.browser_challenge_timeout
-            while time.monotonic() < deadline:
-                if await self._has_abt_cookie() and "доступ ограничен" not in title.lower():
-                    break
-
-                await self._simulate_human_interaction(page)
-
+        async with self._get_warm_lock(domain):
+            existing = self._warm_pages.get(domain)
+            if existing is not None:
+                is_valid = False
                 with suppress(Exception):
-                    reload_btn = await page.query_selector(
-                        "button#reload-button, button[type='submit'], a.reload-button, button"
+                    is_valid = (
+                        not existing.is_closed()
+                        and is_ozon_host(urlparse(existing.url).hostname)
+                        and not self._should_refresh_warm_page(domain)
                     )
-                    if reload_btn:
-                        btn_text = ((await reload_btn.inner_text()) or "").strip().lower()
-                        if any(w in btn_text for w in ("обновить", "продолжить", "reload", "повторить")):
-                            await reload_btn.click()
+                if is_valid:
+                    self._record_warm_page_use(domain)
+                    return existing
+                self._warm_pages.pop(domain, None)
+                self._warm_page_meta.pop(domain, None)
+                with suppress(Exception):
+                    await existing.close()
 
-                await asyncio.sleep(0.8)
+            page = await self._context.new_page()
+            await self._apply_cdp_stealth(page)
+            home_url = f"https://www.{domain}/" if domain == "ozon.ru" else f"https://{domain}/"
+
+            try:
+                resp = await page.goto(home_url, wait_until="domcontentloaded", timeout=12_000)
+                status = resp.status if resp else 0
+                title = ""
                 with suppress(Exception):
                     title = (await page.title()).strip()
-                    if title and "доступ ограничен" not in title.lower() and "почти готово" not in title.lower():
+
+                deadline = time.monotonic() + self.settings.browser_challenge_timeout
+                while time.monotonic() < deadline:
+                    if await self._has_abt_cookie() and "доступ ограничен" not in title.lower():
                         break
 
-            has_abt = await self._has_abt_cookie()
-            log(
-                f"Прогрев витрины {domain}: HTTP {status}, title={title!r}, "
-                f"abt_data={'да' if has_abt else 'нет'}, url={page.url}"
-            )
-            self._warm_pages[domain] = page
-            return page
-        except Exception as exc:
-            log(f"Ошибка прогрева витрины {domain}: {type(exc).__name__}: {exc}", logging.DEBUG)
-            with suppress(Exception):
-                await page.close()
-            return None
+                    await self._simulate_human_interaction(page)
+
+                    with suppress(Exception):
+                        reload_btn = await page.query_selector(
+                            "button#reload-button, button[type='submit'], a.reload-button, button"
+                        )
+                        if reload_btn:
+                            btn_text = ((await reload_btn.inner_text()) or "").strip().lower()
+                            if any(w in btn_text for w in ("обновить", "продолжить", "reload", "повторить")):
+                                await reload_btn.click()
+
+                    await asyncio.sleep(0.8)
+                    with suppress(Exception):
+                        title = (await page.title()).strip()
+                        if title and "доступ ограничен" not in title.lower() and "почти готово" not in title.lower():
+                            break
+
+                has_abt = await self._has_abt_cookie()
+                log(
+                    f"Прогрев витрины {domain}: HTTP {status}, title={title!r}, "
+                    f"abt_data={'да' if has_abt else 'нет'}, url={page.url}"
+                )
+                self._warm_pages[domain] = page
+                self._warm_page_meta[domain] = (time.monotonic(), 1)
+                return page
+            except Exception as exc:
+                log(f"Ошибка прогрева витрины {domain}: {type(exc).__name__}: {exc}", logging.DEBUG)
+                with suppress(Exception):
+                    await page.close()
+                return None
     async def _fetch_via_inpage_api(self, page, short_path: str, base_url: str) -> str | None:
         """Выполняет запросы к entrypoint-api / composer-api и самой короткой ссылке прямо из контекста прогретой страницы."""
         if not short_path or not short_path.startswith("/"):
@@ -136,6 +148,8 @@ class OzonBrowserMixin:
         *,
         rub_to_byn_rate: float = 0.0345,
         canonical_url: str = "",
+        require_avg_price: bool = True,
+        require_image: bool = True,
     ) -> tuple[ProductCardData | None, list[dict]]:
         """Получает данные карточки товара Ozon (название, цена в BYN, средняя цена за месяц, главное фото, наличие) через браузер.
 
@@ -155,6 +169,7 @@ class OzonBrowserMixin:
             if not await self._ensure_context():
                 return None, []
 
+        async with self._page_semaphore:
             self._last_used = time.time()
             storefronts: list[str] = ["ozon.by"]
             for domain in self.settings.ozon_preferred_storefronts:
@@ -168,11 +183,12 @@ class OzonBrowserMixin:
                 default_currency = "BYN" if domain == "ozon.by" else "RUB"
                 warm_page = await self._warm_up_storefront(domain)
                 inpage_card: ProductCardData | None = None
+                has_cheaper_hint = False
 
                 if warm_page is not None:
                     with suppress(Exception):
                         inpage_bundle_str = await warm_page.evaluate(
-                            """async ({ encodedPath }) => {
+                            """async ({ encodedPath, fetchModals }) => {
                                 const endpoints = [
                                     `/api/entrypoint-api.bx/page/json/v2?url=${encodedPath}`,
                                     `/api/composer-api.bx/page/json/v2?url=${encodedPath}`
@@ -198,10 +214,15 @@ class OzonBrowserMixin:
                                 }
                                 if (!mainText) return '';
 
+                                const lowerMain = mainText.toLowerCase();
+                                const hasCheaperHint = (
+                                    lowerMain.includes('стало дешевле') ||
+                                    lowerMain.includes('pricedecrease') ||
+                                    lowerMain.includes('↓')
+                                );
                                 const modalTexts = [];
                                 try {
-                                    const lowerMain = mainText.toLowerCase();
-                                    if (lowerMain.includes('стало дешевле') || lowerMain.includes('pricedecrease') || lowerMain.includes('/modal/')) {
+                                    if (fetchModals && (hasCheaperHint || lowerMain.includes('/modal/'))) {
                                         const parsed = JSON.parse(mainText);
                                         const ws = (parsed && parsed.widgetStates) || {};
                                         const candidateModalUrls = new Set();
@@ -261,9 +282,9 @@ class OzonBrowserMixin:
                                     }
                                 } catch (e) {}
 
-                                return JSON.stringify({ main: mainText, modals: modalTexts });
+                                return JSON.stringify({ main: mainText, modals: modalTexts, hasCheaperHint });
                             }""",
-                            {"encodedPath": encoded_path},
+                            {"encodedPath": encoded_path, "fetchModals": require_avg_price},
                         )
                         if inpage_bundle_str:
                             bundle = json.loads(inpage_bundle_str)
@@ -273,6 +294,7 @@ class OzonBrowserMixin:
                                     return ProductCardData(in_stock=False), cookies
                                 raw_main = bundle.get("main") or ""
                                 modal_list = bundle.get("modals") or []
+                                has_cheaper_hint = bool(bundle.get("hasCheaperHint"))
                                 data = json.loads(raw_main) if raw_main else None
                                 if isinstance(data, dict):
                                     inpage_card = parse_ozon_composer_payload(
@@ -285,7 +307,7 @@ class OzonBrowserMixin:
                                         return inpage_card, cookies
 
                                     # Если средняя цена не нашлась в основном ответе, проверяем подгруженные JSON модальных окон
-                                    if inpage_card and inpage_card.avg_month_price_byn is None:
+                                    if require_avg_price and inpage_card and inpage_card.avg_month_price_byn is None:
                                         extra_modal_urls = extract_ozon_price_modal_urls(data)
                                         for m_raw in modal_list:
                                             with suppress(Exception):
@@ -311,7 +333,7 @@ class OzonBrowserMixin:
                                         if inpage_card.avg_month_price_byn is None and extra_modal_urls and not modal_list:
                                             for m_path in extra_modal_urls[:2]:
                                                 with suppress(Exception):
-                                                    enc_m = quote(m_path, safe="/?=&")
+                                                    enc_m = quote(m_path, safe="")
                                                     m_str = await warm_page.evaluate(
                                                         """async ({ encM }) => {
                                                             try {
@@ -343,12 +365,16 @@ class OzonBrowserMixin:
                                                             inpage_card = replace(inpage_card, avg_month_price_byn=m_avg)
                                                             break
 
+                                    has_required_image = (not require_image) or bool(inpage_card and inpage_card.image_url)
+                                    has_required_avg = (not require_avg_price) or (
+                                        inpage_card is not None and inpage_card.avg_month_price_byn is not None
+                                    )
                                     if (
                                         inpage_card
                                         and inpage_card.title
                                         and inpage_card.price_byn is not None
-                                        and inpage_card.image_url
-                                        and inpage_card.avg_month_price_byn is not None
+                                        and has_required_image
+                                        and (has_required_avg or (require_avg_price and not has_cheaper_hint))
                                     ):
                                         cookies = await self._export_cookies()
                                         log(
@@ -364,17 +390,10 @@ class OzonBrowserMixin:
 
                 intercepted_avg_byn: float | None = None
                 intercepted_card: ProductCardData | None = None
+                response_tasks: set[asyncio.Task] = set()
 
                 # Блокируем загрузку тяжёлых картинок, видео и шрифтов на вкладке-доноре, чтобы страница и Vue-гидратация загружались в 3 раза быстрее
-                async def _fast_route_handler(route) -> None:
-                    with suppress(Exception):
-                        if route.request.resource_type in {"image", "media", "font"}:
-                            await route.abort()
-                            return
-                        await route.continue_()
-
-                with suppress(Exception):
-                    await nav_page.route("**/*", _fast_route_handler)
+                await self._install_fast_route(nav_page)
 
                 async def _handle_ozon_response(
                     resp,
@@ -439,7 +458,12 @@ class OzonBrowserMixin:
                             if found_txt_avg is not None:
                                 intercepted_avg_byn = found_txt_avg
 
-                nav_page.on("response", lambda r: asyncio.create_task(_handle_ozon_response(r)))
+                def _on_ozon_response(resp) -> None:
+                    task = asyncio.create_task(_handle_ozon_response(resp))
+                    response_tasks.add(task)
+                    task.add_done_callback(response_tasks.discard)
+
+                nav_page.on("response", _on_ozon_response)
 
                 target_url = (
                     f"https://{domain}{product_path}"
@@ -452,85 +476,101 @@ class OzonBrowserMixin:
                         cookies = await self._export_cookies()
                         return ProductCardData(in_stock=False), cookies
 
-                    # Ожидаем появления кнопки «Стало дешевле» (или уже отрисованной «Средняя за ...») до 3.2 сек
-                    wait_deadline = time.monotonic() + 3.2
-                    cheaper_found = False
-                    while time.monotonic() < wait_deadline:
-                        if intercepted_avg_byn is not None:
-                            break
-                        with suppress(Exception):
-                            state_check = await nav_page.evaluate(
-                                """() => {
-                                    const txt = (document.body ? document.body.innerText : '').toLowerCase();
-                                    if (txt.includes('средняя за') || txt.includes('цена сейчас')) return 'modal_ready';
-                                    if (txt.includes('стало дешевле')) return 'button_ready';
-                                    return '';
-                                }"""
-                            )
-                            if state_check == "modal_ready":
+                    if require_avg_price:
+                        # Ожидаем появления кнопки «Стало дешевле» (или уже отрисованной «Средняя за ...») до 3.2 сек
+                        wait_deadline = time.monotonic() + 3.2
+                        cheaper_found = False
+                        while time.monotonic() < wait_deadline:
+                            if intercepted_avg_byn is not None:
                                 break
-                            if state_check == "button_ready":
-                                cheaper_found = True
-                                break
-                        await asyncio.sleep(0.22)
-
-                    # Если кнопка «Стало дешевле» найдена, кликаем по ней (Playwright + JS) и ждём открытия попапа / XHR-ответа
-                    if cheaper_found and intercepted_avg_byn is None:
-                        for click_attempt in range(2):
                             with suppress(Exception):
-                                for sel in (
-                                    '[data-widget="webPrice"] >> text=Стало дешевле',
-                                    'text=Стало дешевле',
-                                ):
-                                    cheaper_el = await nav_page.query_selector(sel)
-                                    if cheaper_el:
-                                        await cheaper_el.click(timeout=1200, force=True)
-                                        break
-                            with suppress(Exception):
-                                await nav_page.evaluate(
+                                state_check = await nav_page.evaluate(
                                     """() => {
-                                        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                                        let node;
-                                        while ((node = walker.nextNode())) {
-                                            if (node.nodeValue && node.nodeValue.toLowerCase().includes('стало дешевле')) {
-                                                const el = node.parentElement;
-                                                if (!el) continue;
-                                                const clickable = el.closest('button, a, [role="button"], [tabindex]') || el;
-                                                for (const target of [clickable, el, el.parentElement]) {
-                                                    if (!target) continue;
-                                                    try { target.click(); } catch (e) {}
-                                                    try {
-                                                        target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-                                                        target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-                                                        target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                                                    } catch (e) {}
-                                                }
-                                                break;
-                                            }
-                                        }
+                                        const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                                        if (txt.includes('средняя за') || txt.includes('цена сейчас')) return 'modal_ready';
+                                        if (txt.includes('стало дешевле')) return 'button_ready';
+                                        return '';
                                     }"""
                                 )
-
-                            # Ждём появления текста модального окна («Средняя за ...» / «Цена сейчас») или перехвата XHR
-                            popup_deadline = time.monotonic() + (1.1 if click_attempt == 0 else 1.4)
-                            modal_appeared = False
-                            while time.monotonic() < popup_deadline:
-                                if intercepted_avg_byn is not None:
-                                    modal_appeared = True
+                                if state_check == "modal_ready":
                                     break
+                                if state_check == "button_ready":
+                                    cheaper_found = True
+                                    break
+                            await asyncio.sleep(0.22)
+
+                        # Если кнопка «Стало дешевле» найдена, кликаем по ней (Playwright + JS) и ждём открытия попапа / XHR-ответа
+                        if cheaper_found and intercepted_avg_byn is None:
+                            for click_attempt in range(2):
                                 with suppress(Exception):
-                                    has_modal_txt = await nav_page.evaluate(
+                                    for sel in (
+                                        '[data-widget="webPrice"] >> text=Стало дешевле',
+                                        'text=Стало дешевле',
+                                    ):
+                                        cheaper_el = await nav_page.query_selector(sel)
+                                        if cheaper_el:
+                                            await cheaper_el.click(timeout=1200, force=True)
+                                            break
+                                with suppress(Exception):
+                                    await nav_page.evaluate(
                                         """() => {
-                                            const txt = (document.body ? document.body.innerText : '').toLowerCase();
-                                            return txt.includes('средняя за') || txt.includes('цена сейчас');
+                                            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                                            let node;
+                                            while ((node = walker.nextNode())) {
+                                                if (node.nodeValue && node.nodeValue.toLowerCase().includes('стало дешевле')) {
+                                                    const el = node.parentElement;
+                                                    if (!el) continue;
+                                                    const clickable = el.closest('button, a, [role="button"], [tabindex]') || el;
+                                                    for (const target of [clickable, el, el.parentElement]) {
+                                                        if (!target) continue;
+                                                        try { target.click(); } catch (e) {}
+                                                        try {
+                                                            target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                                                            target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                                                            target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                                                        } catch (e) {}
+                                                    }
+                                                    break;
+                                                }
+                                            }
                                         }"""
                                     )
-                                    if has_modal_txt:
+
+                                # Ждём появления текста модального окна («Средняя за ...» / «Цена сейчас») или перехвата XHR
+                                popup_deadline = time.monotonic() + (1.1 if click_attempt == 0 else 1.4)
+                                modal_appeared = False
+                                while time.monotonic() < popup_deadline:
+                                    if intercepted_avg_byn is not None:
                                         modal_appeared = True
                                         break
-                                await asyncio.sleep(0.14)
-                            if modal_appeared:
+                                    with suppress(Exception):
+                                        has_modal_txt = await nav_page.evaluate(
+                                            """() => {
+                                                const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                                                return txt.includes('средняя за') || txt.includes('цена сейчас');
+                                            }"""
+                                        )
+                                        if has_modal_txt:
+                                            modal_appeared = True
+                                            break
+                                    await asyncio.sleep(0.14)
+                                if modal_appeared:
+                                    break
+                    else:
+                        wait_deadline = time.monotonic() + 1.5
+                        while time.monotonic() < wait_deadline:
+                            if intercepted_card and (
+                                intercepted_card.in_stock is False
+                                or (intercepted_card.title and intercepted_card.price_byn is not None)
+                            ):
                                 break
+                            with suppress(Exception):
+                                ready = await nav_page.evaluate(
+                                    """() => Boolean(document.querySelector('[data-widget="webPrice"]'))"""
+                                )
+                                if ready:
+                                    break
+                            await asyncio.sleep(0.15)
 
                     html_content = await nav_page.content()
                     dom_card = parse_html_product_card(
@@ -600,23 +640,25 @@ class OzonBrowserMixin:
                                 or (intercepted_card.old_price_byn if intercepted_card else None)
                                 or (dom_card.old_price_byn if dom_card else None)
                             )
-                            extra_avg = (
-                                intercepted_avg_byn
-                                or extract_avg_month_price_from_text(
-                                    modal_text,
-                                    actual_price_byn=ref_price,
-                                    old_price_byn=ref_old,
-                                    default_currency=default_currency,
-                                    rub_to_byn_rate=rub_to_byn_rate,
+                            extra_avg = None
+                            if require_avg_price:
+                                extra_avg = (
+                                    intercepted_avg_byn
+                                    or extract_avg_month_price_from_text(
+                                        modal_text,
+                                        actual_price_byn=ref_price,
+                                        old_price_byn=ref_old,
+                                        default_currency=default_currency,
+                                        rub_to_byn_rate=rub_to_byn_rate,
+                                    )
+                                    or extract_avg_month_price_from_text(
+                                        body_text,
+                                        actual_price_byn=ref_price,
+                                        old_price_byn=ref_old,
+                                        default_currency=default_currency,
+                                        rub_to_byn_rate=rub_to_byn_rate,
+                                    )
                                 )
-                                or extract_avg_month_price_from_text(
-                                    body_text,
-                                    actual_price_byn=ref_price,
-                                    old_price_byn=ref_old,
-                                    default_currency=default_currency,
-                                    rub_to_byn_rate=rub_to_byn_rate,
-                                )
-                            )
                             if dom_card:
                                 dom_card = replace(
                                     dom_card,
@@ -649,6 +691,7 @@ class OzonBrowserMixin:
                 except Exception as exc:
                     log(f"Ошибка чтения карточки Ozon {sku} в браузере ({domain}): {exc}", logging.DEBUG)
                 finally:
+                    await self._drain_tasks(response_tasks)
                     with suppress(Exception):
                         await nav_page.close()
 
@@ -667,6 +710,7 @@ class OzonBrowserMixin:
             if not await self._ensure_context():
                 return None, []
 
+        async with self._page_semaphore:
             self._last_used = time.time()
             parsed = urlparse(clean_url)
             short_path = parsed.path or ""

@@ -473,6 +473,29 @@ class WildberriesMixin:
 
         return card_data
 
+    async def _fetch_wb_batch_via_browser(
+        self,
+        requested: list[str],
+        rub_rate: float,
+    ) -> dict[str, ProductCardData | None]:
+        browser_resolver = getattr(self, "browser_resolver", None)
+        if (
+            browser_resolver is not None
+            and getattr(browser_resolver, "is_available", False)
+            and hasattr(browser_resolver, "fetch_wb_products_batch")
+        ):
+            batch_cards, fresh_cookies = await browser_resolver.fetch_wb_products_batch(
+                requested,
+                rub_to_byn_rate=rub_rate,
+            )
+            if fresh_cookies:
+                if hasattr(self, "_sync_cookies_to_http_clients"):
+                    self._sync_cookies_to_http_clients(fresh_cookies)
+                self._clear_wb_host_blocked()
+            if batch_cards:
+                return {sku: batch_cards.get(sku) for sku in requested}
+        return {sku: None for sku in requested}
+
     async def fetch_wb_cards_batch(
         self,
         skus: Iterable[str],
@@ -481,12 +504,12 @@ class WildberriesMixin:
         requested = list(dict.fromkeys(str(sku).strip() for sku in skus if str(sku).strip()))[:20]
         if not requested:
             return {}
-        if self._is_wb_host_blocked("card.wb.ru"):
-            return {sku: None for sku in requested}
         if hasattr(self, "get_rub_to_byn_rate"):
             rub_rate = await self.get_rub_to_byn_rate()
         else:
             rub_rate = getattr(self, "_rub_to_byn_rate", 0.0345)
+        if self._is_wb_host_blocked("card.wb.ru"):
+            return await self._fetch_wb_batch_via_browser(requested, rub_rate)
         encoded_skus = ",".join(requested)
         url = (
             "https://card.wb.ru/cards/v4/detail"
@@ -502,8 +525,10 @@ class WildberriesMixin:
             timeout_override=8.0,
         )
         if not payload or payload.get("_http_status") in {403, 404, 429}:
-            if payload and payload.get("_http_status") in {403, 429}:
+            status = payload.get("_http_status") if payload else None
+            if status in {403, 429}:
                 self._mark_wb_host_blocked("card.wb.ru")
+                return await self._fetch_wb_batch_via_browser(requested, rub_rate)
             return {sku: None for sku in requested}
         self._clear_wb_host_blocked("card.wb.ru")
         return {

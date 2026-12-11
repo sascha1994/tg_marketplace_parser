@@ -24,18 +24,80 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
         self._cdp_browser = None
         self._is_cdp: bool = False
         self._warm_pages: dict[str, object] = {}
+        self._warm_locks: dict[str, asyncio.Lock] = {}
+        self._warm_page_meta: dict[str, tuple[float, int]] = {}
         self._lock = asyncio.Lock()
+        try:
+            concurrency = max(1, int(os.getenv("BROWSER_CONCURRENCY", "2")))
+        except ValueError:
+            concurrency = 2
+        self._page_semaphore = asyncio.Semaphore(concurrency)
         self._last_used: float = 0.0
         self._idle_task: asyncio.Task | None = None
         self._available: bool = bool(settings.use_browser_resolver and async_playwright_factory is not None)
         self._cdp_ua_metadata: dict | None = None
         self.last_cookies: list[dict] = []
+        self._last_cookies_written_at: float = 0.0
+        self._last_cookie_sig: tuple[tuple[str, str], ...] = ()
     @property
     def is_available(self) -> bool:
         return self._available
     @property
     def is_running(self) -> bool:
         return self._context is not None
+    def _get_warm_lock(self, domain: str) -> asyncio.Lock:
+        lock = self._warm_locks.get(domain)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._warm_locks[domain] = lock
+        return lock
+
+    def _should_refresh_warm_page(
+        self,
+        domain: str,
+        max_uses: int = 150,
+        max_age_seconds: float = 3600.0,
+    ) -> bool:
+        meta = self._warm_page_meta.get(domain)
+        if meta is None:
+            return False
+        created_at, uses = meta
+        return uses >= max_uses or (time.monotonic() - created_at) >= max_age_seconds
+
+    def _record_warm_page_use(self, domain: str) -> None:
+        meta = self._warm_page_meta.get(domain)
+        if meta is None:
+            self._warm_page_meta[domain] = (time.monotonic(), 1)
+        else:
+            created_at, uses = meta
+            self._warm_page_meta[domain] = (created_at, uses + 1)
+
+    @staticmethod
+    async def _drain_tasks(tasks: set[asyncio.Task], timeout: float = 0.35) -> None:
+        if not tasks:
+            return
+        pending = [task for task in tasks if not task.done()]
+        if pending:
+            _done, still_pending = await asyncio.wait(pending, timeout=timeout)
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                with suppress(Exception):
+                    await asyncio.gather(*still_pending, return_exceptions=True)
+        tasks.clear()
+
+    @staticmethod
+    async def _install_fast_route(page) -> None:
+        async def _fast_route_handler(route) -> None:
+            with suppress(Exception):
+                if route.request.resource_type in {"image", "media", "font"}:
+                    await route.abort()
+                    return
+                await route.continue_()
+
+        with suppress(Exception):
+            await page.route("**/*", _fast_route_handler)
+
     async def start_idle_monitor(self) -> None:
         if self._idle_task is None and self._available:
             self._idle_task = asyncio.create_task(self._idle_watchdog(), name="ozon-browser-watchdog")
@@ -104,6 +166,9 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
 
             cdp = await page.context.new_cdp_session(page)
             await cdp.send("Emulation.setUserAgentOverride", self._cdp_ua_metadata)
+            if hasattr(cdp, "detach"):
+                with suppress(Exception):
+                    await cdp.detach()
     async def _ensure_context(self) -> bool:
         if not self._available:
             return False
@@ -208,9 +273,25 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
             cookies = await self._context.cookies()
             if cookies:
                 self.last_cookies = cookies
-                with suppress(OSError):
-                    with open(self.settings.cookies_cache_path, "w", encoding="utf-8") as f:
-                        json.dump(cookies, f, ensure_ascii=False)
+                now = time.monotonic()
+                sig = tuple(
+                    sorted(
+                        (str(c.get("name") or ""), str(c.get("value") or ""))
+                        for c in cookies
+                        if str(c.get("name") or "") in {"abt_data", "x_wbaas_token", "_wbauid", "___wb"}
+                        or str(c.get("name") or "").startswith(("x_wbaas", "___wb"))
+                    )
+                )
+                if (
+                    self._last_cookies_written_at <= 0.0
+                    or sig != self._last_cookie_sig
+                    or (now - self._last_cookies_written_at) >= 60.0
+                ):
+                    with suppress(OSError):
+                        with open(self.settings.cookies_cache_path, "w", encoding="utf-8") as f:
+                            json.dump(cookies, f, ensure_ascii=False)
+                        self._last_cookies_written_at = now
+                        self._last_cookie_sig = sig
                 return cookies
         return []
     async def _close_unlocked(self) -> None:
@@ -218,6 +299,7 @@ class OzonBrowserResolver(OzonBrowserMixin, WildberriesBrowserMixin):
             with suppress(Exception):
                 await page.close()
         self._warm_pages.clear()
+        self._warm_page_meta.clear()
         if self._context is not None:
             if not self._is_cdp:
                 with suppress(Exception):

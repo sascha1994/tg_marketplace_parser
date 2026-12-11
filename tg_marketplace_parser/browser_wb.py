@@ -4,7 +4,8 @@ import json
 import logging
 import re
 import time
-from .common import clean_product_title, log, normalize_image_url
+from urllib.parse import urlparse
+from .common import clean_product_title, is_wb_host, log, normalize_image_url
 from .constants import OUT_OF_STOCK_MARKERS, WB_BASKET_HOST_IN_URL_RE, WB_BASKET_VOL_CACHE
 from .marketplace_parsing import get_wb_card_image_url, merge_card_data, parse_html_product_card, parse_wb_detail_payload, parse_wb_price_history_avg, parse_wb_price_history_latest
 from .marketplace_parsing import wb_category_path
@@ -13,13 +14,155 @@ from .pricing import convert_to_byn, parse_price_value_and_currency
 
 
 class WildberriesBrowserMixin:
+    async def _warm_up_wb_storefront(self, host: str = "www.wildberries.by"):
+        """Открывает и прогревает главную страницу витрины Wildberries для in-page API запросов."""
+        assert self._context is not None
+        async with self._get_warm_lock(host):
+            existing = self._warm_pages.get(host)
+            if existing is not None:
+                is_valid = False
+                with suppress(Exception):
+                    is_valid = (
+                        not existing.is_closed()
+                        and is_wb_host(urlparse(existing.url).hostname)
+                        and not self._should_refresh_warm_page(host)
+                    )
+                if is_valid:
+                    self._record_warm_page_use(host)
+                    return existing
+                self._warm_pages.pop(host, None)
+                self._warm_page_meta.pop(host, None)
+                with suppress(Exception):
+                    await existing.close()
+
+            page = await self._context.new_page()
+            await self._apply_cdp_stealth(page)
+            try:
+                await page.goto(f"https://{host}/", wait_until="domcontentloaded", timeout=12_000)
+                deadline = time.monotonic() + min(6.0, float(self.settings.browser_challenge_timeout))
+                while time.monotonic() < deadline:
+                    with suppress(Exception):
+                        cookies = await self._context.cookies()
+                        if any(
+                            str(c.get("name") or "").startswith(("x_wbaas", "_wb", "___wb"))
+                            and c.get("value")
+                            for c in cookies
+                        ):
+                            break
+                    await self._simulate_human_interaction(page)
+                    await asyncio.sleep(0.5)
+
+                self._warm_pages[host] = page
+                self._warm_page_meta[host] = (time.monotonic(), 1)
+                return page
+            except Exception as exc:
+                log(f"Ошибка прогрева витрины Wildberries {host}: {type(exc).__name__}: {exc}", logging.DEBUG)
+                with suppress(Exception):
+                    await page.close()
+                return None
+
+    async def _fetch_wb_detail_inpage(
+        self,
+        page,
+        skus: list[str],
+        *,
+        rub_to_byn_rate: float = 0.0345,
+    ) -> dict[str, ProductCardData | None]:
+        """Выполняет in-page fetch() к внутреннему API карточек WB сразу для одного или нескольких SKU."""
+        requested = list(dict.fromkeys(str(s).strip() for s in skus if str(s).strip()))[:20]
+        if not requested:
+            return {}
+
+        with suppress(Exception):
+            inpage_raw = await page.evaluate(
+                """async ({ nmParam, dest, spp }) => {
+                    const urls = [
+                        `/__internal/card/cards/v4/detail?appType=1&curr=byn&dest=${dest}&spp=${spp}&nm=${nmParam}`,
+                        `/__internal/card/cards/v4/detail?appType=1&curr=rub&dest=-1257786&spp=${spp}&nm=${nmParam}`,
+                        `https://card.wb.ru/cards/v4/detail?appType=1&curr=byn&dest=${dest}&spp=${spp}&nm=${nmParam}`
+                    ];
+                    let emptyFallback = '';
+                    for (const u of urls) {
+                        try {
+                            const r = await fetch(u, { credentials: 'include', headers: { 'Accept': 'application/json' } });
+                            if (!r.ok) continue;
+                            const txt = await r.text();
+                            if (!txt || !txt.includes('"products"')) continue;
+                            const parsed = JSON.parse(txt);
+                            const prods = (parsed && parsed.data && parsed.data.products) || (parsed && parsed.products);
+                            if (Array.isArray(prods)) {
+                                if (prods.length > 0) {
+                                    return JSON.stringify({ url: u, body: txt });
+                                }
+                                if (!emptyFallback) {
+                                    emptyFallback = JSON.stringify({ url: u, body: txt });
+                                }
+                            }
+                        } catch (e) {}
+                    }
+                    return emptyFallback;
+                }""",
+                {
+                    "nmParam": ",".join(requested),
+                    "dest": self.settings.wb_dest_byn,
+                    "spp": self.settings.wb_spp,
+                },
+            )
+            if inpage_raw:
+                wrapper = json.loads(inpage_raw)
+                u_str = str(wrapper.get("url") or "")
+                b_obj = json.loads(wrapper.get("body") or "{}")
+                api_curr = "BYN" if "curr=byn" in u_str.lower() else "RUB"
+                return {
+                    sku: parse_wb_detail_payload(
+                        b_obj,
+                        sku=sku,
+                        currency=api_curr,
+                        rub_to_byn_rate=rub_to_byn_rate,
+                    )
+                    for sku in requested
+                }
+        return {}
+
+    async def fetch_wb_products_batch(
+        self,
+        skus: list[str],
+        *,
+        rub_to_byn_rate: float = 0.0345,
+    ) -> tuple[dict[str, ProductCardData | None], list[dict]]:
+        """Пакетно проверяет до 20 SKU Wildberries через прогретую вкладку браузера."""
+        requested = list(dict.fromkeys(str(s).strip() for s in skus if str(s).strip()))[:20]
+        if not self._available or not requested:
+            return {}, []
+
+        async with self._lock:
+            if not await self._ensure_context():
+                return {}, []
+
+        async with self._page_semaphore:
+            self._last_used = time.time()
+            for host in ("www.wildberries.by", "www.wildberries.ru"):
+                warm_page = await self._warm_up_wb_storefront(host)
+                if warm_page is None:
+                    continue
+                cards = await self._fetch_wb_detail_inpage(
+                    warm_page,
+                    requested,
+                    rub_to_byn_rate=rub_to_byn_rate,
+                )
+                if cards:
+                    cookies = await self._export_cookies()
+                    return cards, cookies
+            cookies = await self._export_cookies()
+            return {}, cookies
+
     async def fetch_wb_product_card(
         self,
         sku: str,
         *,
         rub_to_byn_rate: float = 0.0345,
     ) -> tuple[ProductCardData | None, list[dict]]:
-        """Получает карточку товара Wildberries через браузер Playwright (перехват XHR + чтение DOM).
+        """Получает карточку товара Wildberries через браузер Playwright (in-page API + перехват XHR + чтение DOM).
 
         Используется как надёжный обход, когда публичные API card.wb.ru / search.wb.ru закрыты антиботом (HTTP 403).
         """
@@ -30,8 +173,29 @@ class WildberriesBrowserMixin:
             if not await self._ensure_context():
                 return None, []
 
+        async with self._page_semaphore:
             self._last_used = time.time()
             assert self._context is not None
+
+            # Быстрый путь: in-page fetch через прогретую вкладку без открытия новой вкладки
+            warm_page = await self._warm_up_wb_storefront("www.wildberries.by")
+            if warm_page is not None:
+                inpage_map = await self._fetch_wb_detail_inpage(
+                    warm_page,
+                    [sku],
+                    rub_to_byn_rate=rub_to_byn_rate,
+                )
+                inpage_card = inpage_map.get(sku)
+                if inpage_card and (
+                    inpage_card.in_stock is False
+                    or (inpage_card.title and inpage_card.price_byn is not None)
+                ):
+                    cookies = await self._export_cookies()
+                    log(
+                        f"Карточка Wildberries {sku} получена через in-page API браузера: "
+                        f"in_stock={inpage_card.in_stock}, price={inpage_card.price_byn} BYN"
+                    )
+                    return inpage_card, cookies
 
             intercepted_card: ProductCardData | None = None
             intercepted_basket_title = ""
@@ -49,6 +213,8 @@ class WildberriesBrowserMixin:
             for host, default_currency in storefronts:
                 nav_page = await self._context.new_page()
                 await self._apply_cdp_stealth(nav_page)
+                await self._install_fast_route(nav_page)
+                response_tasks: set[asyncio.Task] = set()
 
                 async def _handle_wb_response(resp, curr: str = default_currency) -> None:
                     nonlocal intercepted_card, intercepted_basket_title, intercepted_basket_brand
@@ -113,7 +279,12 @@ class WildberriesBrowserMixin:
                                         rub_to_byn_rate=rub_to_byn_rate,
                                     ) or intercepted_latest_byn
 
-                nav_page.on("response", lambda r: asyncio.create_task(_handle_wb_response(r)))
+                def _on_wb_response(resp) -> None:
+                    task = asyncio.create_task(_handle_wb_response(resp))
+                    response_tasks.add(task)
+                    task.add_done_callback(response_tasks.discard)
+
+                nav_page.on("response", _on_wb_response)
 
                 target_url = f"https://{host}/catalog/{sku}/detail.aspx"
                 try:
@@ -448,6 +619,7 @@ class WildberriesBrowserMixin:
                 except Exception as exc:
                     log(f"Ошибка чтения карточки Wildberries {sku} в браузере ({host}): {exc}", logging.DEBUG)
                 finally:
+                    await self._drain_tasks(response_tasks)
                     with suppress(Exception):
                         await nav_page.close()
 

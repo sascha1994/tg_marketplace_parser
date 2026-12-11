@@ -19,6 +19,9 @@ class OzonMixin:
         original_url: str = "",
         messages: Iterable = (),
         canonical_url: str = "",
+        *,
+        require_avg_price: bool = True,
+        require_image: bool = True,
     ) -> ProductCardData | None:
         """Парсит карточку товара Ozon: красивое название, актуальная цена в BYN, средняя цена за месяц, главное фото и наличие."""
         rub_rate = await self.get_rub_to_byn_rate()
@@ -26,6 +29,18 @@ class OzonMixin:
         encoded_path = quote(product_path, safe="/")
 
         card_data: ProductCardData | None = None
+
+        def _is_card_complete(card: ProductCardData | None) -> bool:
+            if card is None:
+                return False
+            if card.in_stock is False:
+                return True
+            return bool(
+                card.title
+                and card.price_byn is not None
+                and (not require_image or card.image_url)
+                and (not require_avg_price or card.avg_month_price_byn is not None)
+            )
 
         # 1. Пробуем JSON API Ozon (entrypoint-api / composer-api) на витрине ozon.by
         storefronts = ["ozon.by"]
@@ -41,6 +56,7 @@ class OzonMixin:
                 f"https://api.{host}/composer-api.bx/page/json/v2?url={encoded_path}",
                 f"https://www.{host}/api/composer-api.bx/page/json/v2?url={encoded_path}",
             )
+            got_primary_card = False
             for ep_url in endpoints:
                 payload = await self._fetch_json_url(ep_url, headers=OZON_APP_HEADERS)
                 if not payload or "_http_status" in payload:
@@ -55,10 +71,10 @@ class OzonMixin:
                 record_cascade(self, "ozon_api", parsed is not None and parsed.price_byn is not None)
                 if parsed is not None:
                     # Если средняя цена не нашлась напрямую, но в widgetStates есть ссылка на модальное окно «Стало дешевле»
-                    if parsed.avg_month_price_byn is None:
+                    if require_avg_price and parsed.avg_month_price_byn is None:
                         modal_urls = extract_ozon_price_modal_urls(payload)
                         for m_path in modal_urls[:2]:
-                            enc_m = quote(m_path, safe="/?=&")
+                            enc_m = quote(m_path, safe="")
                             m_ep = f"https://{host}/api/entrypoint-api.bx/page/json/v2?url={enc_m}"
                             m_payload = await self._fetch_json_url(m_ep, headers=OZON_APP_HEADERS, timeout_override=4.0)
                             if m_payload and "_http_status" not in m_payload:
@@ -82,26 +98,22 @@ class OzonMixin:
                     card_data = merge_card_data(card_data, parsed)
                     if card_data.in_stock is False:
                         return card_data
-                    if (
-                        card_data.title
-                        and card_data.price_byn is not None
-                        and card_data.image_url
-                        and card_data.avg_month_price_byn is not None
-                    ):
+                    if _is_card_complete(card_data):
                         return card_data
+                    if card_data.title and card_data.price_byn is not None:
+                        got_primary_card = True
+                        break
+            if got_primary_card:
+                break
 
         # 2. Пробуем получить карточку (включая попап «Стало дешевле» и фото) через прогретый браузер Playwright
-        if self.browser_resolver.is_available and (
-            card_data is None
-            or not card_data.title
-            or card_data.price_byn is None
-            or not card_data.image_url
-            or card_data.avg_month_price_byn is None
-        ):
+        if self.browser_resolver.is_available and not _is_card_complete(card_data):
             browser_card, fresh_cookies = await self.browser_resolver.fetch_product_card(
                 sku,
                 rub_to_byn_rate=rub_rate,
                 canonical_url=canonical_url,
+                require_avg_price=require_avg_price,
+                require_image=require_image,
             )
             if fresh_cookies:
                 self._sync_cookies_to_http_clients(fresh_cookies)
@@ -110,7 +122,11 @@ class OzonMixin:
                 card_data = merge_card_data(card_data, browser_card)
                 if card_data.in_stock is False:
                     return card_data
-                if card_data.title and card_data.price_byn is not None and card_data.image_url:
+                if (
+                    card_data.title
+                    and card_data.price_byn is not None
+                    and (not require_image or card_data.image_url)
+                ):
                     return card_data
 
         # 3. Пробуем прямой HTML карточки на ozon.by через curl_cffi
