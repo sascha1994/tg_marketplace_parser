@@ -328,8 +328,8 @@ def parse_wb_detail_payload(
         basic_kop = None
         if isinstance(price_obj, dict):
             prod_kop = (
-                price_obj.get("product")
-                or price_obj.get("total")
+                price_obj.get("total")
+                or price_obj.get("product")
                 or price_obj.get("sale")
                 or price_obj.get("client")
             )

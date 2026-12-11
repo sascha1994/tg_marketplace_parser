@@ -510,7 +510,7 @@ class WildberriesBrowserMixin:
                                     title,
                                     brand,
                                     category,
-                                    priceText: walletPrice || finalPrice,
+                                    priceText: finalPrice || walletPrice,
                                     finalPriceText: finalPrice,
                                     oldPriceText: oldPrice,
                                     soldOutText: soldOutText || (isSoldOutText ? 'нет в наличии' : ''),

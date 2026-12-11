@@ -67,7 +67,7 @@ class Settings:
     ozon_canonical_host: str = "ozon.by"
     ozon_preferred_storefronts: tuple[str, ...] = ("ozon.by", "ozon.ru", "ozon.kz")
     wb_dest_byn: int = -59208
-    wb_spp: int = 30
+    wb_spp: int = 0
     rub_to_byn_fallback_rate: float = 0.0345
     skip_out_of_stock: bool = True
     require_price: bool = True
@@ -177,7 +177,7 @@ class Settings:
             ozon_canonical_host=canonical_host,
             ozon_preferred_storefronts=storefronts,
             wb_dest_byn=env_int("WB_DEST_BYN", default=-59208),
-            wb_spp=env_int("WB_SPP", default=30, minimum=0),
+            wb_spp=env_int("WB_SPP", default=0, minimum=0),
             rub_to_byn_fallback_rate=env_float("RUB_TO_BYN_RATE", default=0.0345, minimum=0.001),
             skip_out_of_stock=env_bool("SKIP_OUT_OF_STOCK", default=True),
             require_price=env_bool("REQUIRE_PRICE", default=True),

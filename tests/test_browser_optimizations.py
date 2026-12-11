@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from tg_marketplace_parser.browser import OzonBrowserResolver
 from tg_marketplace_parser.config import Settings
 from tg_marketplace_parser.market_data import MarketDataMixin
+from tg_marketplace_parser.marketplace_parsing import parse_wb_detail_payload
 from tg_marketplace_parser.models import ParserState, ProductCardData
 
 
@@ -377,3 +378,69 @@ class BrowserOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(resolved)
         resolver._resolve_via_curl_cffi.assert_awaited_once()
         resolver.browser_resolver.resolve_short_url.assert_awaited_once()
+
+    def test_parse_wb_detail_payload_prefers_total_over_product_and_falls_back_to_product(self) -> None:
+        payload_with_total = {
+            "data": {
+                "products": [
+                    {
+                        "id": 72847352,
+                        "name": "Жидкое мыло",
+                        "totalQuantity": 5,
+                        "sizes": [
+                            {
+                                "price": {
+                                    "basic": 6062,
+                                    "product": 910,
+                                    "total": 1037,
+                                    "logistics": 127,
+                                },
+                                "stocks": [{"qty": 5}],
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        card = parse_wb_detail_payload(payload_with_total, sku="72847352", currency="BYN")
+        self.assertIsNotNone(card)
+        self.assertEqual(card.price_byn, 10.37)
+        self.assertEqual(card.old_price_byn, 60.62)
+
+        payload_without_total = {
+            "data": {
+                "products": [
+                    {
+                        "id": 72847352,
+                        "name": "Жидкое мыло",
+                        "totalQuantity": 5,
+                        "sizes": [
+                            {
+                                "price": {
+                                    "basic": 6062,
+                                    "product": 910,
+                                },
+                                "stocks": [{"qty": 5}],
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        fallback_card = parse_wb_detail_payload(payload_without_total, sku="72847352", currency="BYN")
+        self.assertIsNotNone(fallback_card)
+        self.assertEqual(fallback_card.price_byn, 9.10)
+
+    def test_settings_defaults_wb_spp_to_zero(self) -> None:
+        self.assertEqual(make_settings(self._tmpdir.name).wb_spp, 0)
+        env = {
+            "TG_API_ID": "12345",
+            "TG_API_HASH": "hash",
+            "BOT_TOKEN": "token",
+            "ADMIN_ID": "1",
+            "TG_TARGET_CHANNEL": "@target",
+            "TG_FOLDER_NAME": "Скидки",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings.from_env()
+        self.assertEqual(settings.wb_spp, 0)
